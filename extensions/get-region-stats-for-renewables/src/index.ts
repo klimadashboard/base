@@ -2,6 +2,44 @@ import { Router, Request, Response } from "express";
 
 type KnexLike = any;
 
+/**
+ * Latest population per region from the `population` table (one row per region and
+ * Stichtag). `regions.population` is deprecated and will be dropped – don't read it.
+ * Without ids: all regions.
+ */
+async function latestPopulation(
+	database: any,
+	ids?: (string | null | undefined)[]
+): Promise<Map<string, number>> {
+	const query = database("population")
+		.distinctOn("region")
+		.select("region", "value")
+		.whereNotNull("value")
+		.orderBy([{ column: "region" }, { column: "period", order: "desc" }]);
+	if (ids) {
+		const list = [...new Set(ids.filter(Boolean).map(String))];
+		if (!list.length) return new Map();
+		query.whereIn("region", list);
+	}
+	const rows = await query;
+	return new Map(rows.map((r: any) => [String(r.region), Number(r.value)]));
+}
+
+/** Rows (with `id`) with `population` set from the population table */
+async function withPopulation<T extends { id?: any }>(
+	database: any,
+	rows: T[]
+): Promise<(T & { population: number | null })[]> {
+	const pop = await latestPopulation(
+		database,
+		rows.map((r) => (r?.id != null ? String(r.id) : null))
+	);
+	return rows.map((r) => ({
+		...r,
+		population: r?.id != null ? pop.get(String(r.id)) ?? null : null,
+	}));
+}
+
 type RowOut = {
 	region: string; // always code_short || code
 	population: number | null;
@@ -25,7 +63,6 @@ const FIELDS = {
 	id: "id",
 	code_short: "code_short",
 	code: "code",
-	pop: "population",
 	area: "area",
 	layer: "layer",
 	parents: "parents", // JSON array: [{ id, layer }]
@@ -83,9 +120,9 @@ async function fetchRegionsMetaByKeys(
 		const slice = all.slice(i, i + CHUNK);
 		const q = database("regions")
 			.select(
+				`${FIELDS.id} as id`,
 				`${FIELDS.code_short} as code_short`,
 				`${FIELDS.code} as code`,
-				`${FIELDS.pop} as population`,
 				`${FIELDS.area} as area`,
 				`${FIELDS.layer} as layer`
 			)
@@ -94,7 +131,7 @@ async function fetchRegionsMetaByKeys(
 			});
 		if (layer) q.andWhere(FIELDS.layer, layer);
 
-		const rows = await q;
+		const rows = await withPopulation(database, await q);
 		for (const r of rows) {
 			const key = normCode(r);
 			if (!key) continue;
@@ -170,7 +207,6 @@ export default {
 								`${FIELDS.id} as id`,
 								`${FIELDS.code_short} as code_short`,
 								`${FIELDS.code} as code`,
-								`${FIELDS.pop} as population`,
 								`${FIELDS.area} as area`,
 								`${FIELDS.layer} as layer`,
 								`${FIELDS.parents} as parents`
@@ -182,7 +218,7 @@ export default {
 								);
 							})
 							.andWhere(FIELDS.layer, "municipality");
-						results.push(...rows);
+						results.push(...(await withPopulation(database, rows)));
 					}
 					return results;
 				})();
@@ -253,14 +289,13 @@ export default {
 								`${FIELDS.id} as id`,
 								`${FIELDS.code_short} as code_short`,
 								`${FIELDS.code} as code`,
-								`${FIELDS.pop} as population`,
 								`${FIELDS.area} as area`,
 								`${FIELDS.layer} as layer`
 							)
 							.whereIn(FIELDS.id, slice)
 							.andWhere(FIELDS.layer, layer);
 
-						for (const r of rows) {
+						for (const r of await withPopulation(database, rows)) {
 							const key = normCode(r);
 							if (!key) continue;
 							out.set(String(r.id), {

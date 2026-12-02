@@ -1,6 +1,41 @@
 import type { Router, Request, Response } from "express";
 import type { EndpointExtensionContext } from "@directus/extensions";
 
+/**
+ * Latest population per region from the `population` table (one row per region and
+ * Stichtag). `regions.population` is deprecated and will be dropped – don't read it.
+ * Without ids: all regions.
+ */
+async function latestPopulation(
+	database: any,
+	ids?: (string | null | undefined)[]
+): Promise<Map<string, number>> {
+	const query = database("population")
+		.distinctOn("region")
+		.select("region", "value")
+		.whereNotNull("value")
+		.orderBy([{ column: "region" }, { column: "period", order: "desc" }]);
+	if (ids) {
+		const list = [...new Set(ids.filter(Boolean).map(String))];
+		if (!list.length) return new Map();
+		query.whereIn("region", list);
+	}
+	const rows = await query;
+	return new Map(rows.map((r: any) => [String(r.region), Number(r.value)]));
+}
+
+// Latest population of all regions, cached for an hour (search ranks by it)
+let populationCache: { data: Promise<Map<string, number>>; expires: number } | null = null;
+function allPopulation(database: any): Promise<Map<string, number>> {
+	if (!populationCache || populationCache.expires < Date.now()) {
+		const data = latestPopulation(database);
+		populationCache = { data, expires: Date.now() + 60 * 60 * 1000 };
+		data.catch(() => (populationCache = null));
+	}
+	return populationCache.data;
+}
+
+
 export default {
 	id: "get-search-results",
 	handler: (
@@ -74,7 +109,6 @@ export default {
 							"country",
 							"layer",
 							"layer_label",
-							"population",
 							"parents",
 						],
 						limit: -1,
@@ -109,6 +143,10 @@ export default {
 						}
 					}
 
+					const population = await allPopulation(database).catch(
+						() => new Map<string, number>(),
+					);
+
 					const mapRegions = (items: any[], matchType: "exact" | "partial") =>
 						items.map((r) => {
 							let matchedPostcode = "";
@@ -138,7 +176,7 @@ export default {
 								layer: r.layer,
 								matchType,
 								score: matchType === "exact" ? 100 : 50,
-								population: r.population ?? 0,
+								population: population.get(String(r.id)) ?? 0,
 							};
 						});
 

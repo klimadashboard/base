@@ -1,5 +1,28 @@
 import { Router, Request, Response } from "express";
 
+/**
+ * Latest population per region from the `population` table (one row per region and
+ * Stichtag). `regions.population` is deprecated and will be dropped – don't read it.
+ * Without ids: all regions.
+ */
+async function latestPopulation(
+	database: any,
+	ids?: (string | null | undefined)[]
+): Promise<Map<string, number>> {
+	const query = database("population")
+		.distinctOn("region")
+		.select("region", "value")
+		.whereNotNull("value")
+		.orderBy([{ column: "region" }, { column: "period", order: "desc" }]);
+	if (ids) {
+		const list = [...new Set(ids.filter(Boolean).map(String))];
+		if (!list.length) return new Map();
+		query.whereIn("region", list);
+	}
+	const rows = await query;
+	return new Map(rows.map((r: any) => [String(r.region), Number(r.value)]));
+}
+
 export default {
 	id: "get-municipality-renewables-ranking",
 	handler: (router: Router, { database }) => {
@@ -10,7 +33,7 @@ export default {
 			try {
 				// Step 1: Get all municipalities and populations
 				let regionsQuery = database("regions")
-					.select("id", "code_short", "population")
+					.select("id", "code_short")
 					.where("country", country)
 					.andWhere("layer", "municipality");
 
@@ -22,13 +45,18 @@ export default {
 				}
 
 				const regions = await regionsQuery;
+				const population = await latestPopulation(
+					database,
+					regions.map((r: any) => r.id)
+				);
 				const regionMap = new Map<string, { id: string; population: number }>();
 
 				for (const r of regions) {
-					if (r.code_short && r.population && r.population > 0) {
+					const pop = population.get(String(r.id));
+					if (r.code_short && pop && pop > 0) {
 						regionMap.set(r.code_short, {
 							id: r.id,
-							population: r.population,
+							population: pop,
 						});
 					}
 				}

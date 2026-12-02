@@ -1,6 +1,44 @@
 import { Router, Request, Response } from "express";
 import fetch from "node-fetch";
 
+/**
+ * Latest population per region from the `population` table (one row per region and
+ * Stichtag). `regions.population` is deprecated and will be dropped – don't read it.
+ * Without ids: all regions.
+ */
+async function latestPopulation(
+	database: any,
+	ids?: (string | null | undefined)[]
+): Promise<Map<string, number>> {
+	const query = database("population")
+		.distinctOn("region")
+		.select("region", "value")
+		.whereNotNull("value")
+		.orderBy([{ column: "region" }, { column: "period", order: "desc" }]);
+	if (ids) {
+		const list = [...new Set(ids.filter(Boolean).map(String))];
+		if (!list.length) return new Map();
+		query.whereIn("region", list);
+	}
+	const rows = await query;
+	return new Map(rows.map((r: any) => [String(r.region), Number(r.value)]));
+}
+
+/** Rows (with `id`) with `population` set from the population table */
+async function withPopulation<T extends { id?: any }>(
+	database: any,
+	rows: T[]
+): Promise<(T & { population: number | null })[]> {
+	const pop = await latestPopulation(
+		database,
+		rows.map((r) => (r?.id != null ? String(r.id) : null))
+	);
+	return rows.map((r) => ({
+		...r,
+		population: r?.id != null ? pop.get(String(r.id)) ?? null : null,
+	}));
+}
+
 const typeDefs = [
 	{
 		key: "summerDay",
@@ -115,7 +153,7 @@ const buildCarDensityPanel = (
 
 export default {
 	id: "get-region-summary",
-	handler: (router: Router, { services }) => {
+	handler: (router: Router, { services, database }) => {
 		const { ItemsService } = services;
 
 		router.get("/", async (req: Request, res: Response) => {
@@ -141,7 +179,6 @@ export default {
 						"name",
 						"center",
 						"attributes",
-						"population",
 						"area",
 						"code_short",
 						"code",
@@ -151,6 +188,11 @@ export default {
 						"layer_label",
 					],
 				});
+
+				if (region) {
+					region.population =
+						(await latestPopulation(database, [region.id])).get(String(region.id)) ?? null;
+				}
 
 				if (!region?.center || region.center.length !== 2) {
 					return res
@@ -178,7 +220,6 @@ export default {
 						"name",
 						"code_short",
 						"code",
-						"population",
 						"parents",
 						"country",
 					] as const;
@@ -245,6 +286,8 @@ export default {
 							`Wide scan fallback: scanned ${all.length} municipalities, matched ${muniRows.length} via parents.id=${idStr}`
 						);
 					}
+
+					muniRows = await withPopulation(database, muniRows);
 
 					const muniCodesShort = muniRows
 						.map((r: any) => r.code_short)
@@ -662,10 +705,10 @@ export default {
 								"layer_label",
 								"layer",
 								"parents",
-								"population",
 							],
 							limit: -1,
 						});
+						parentRegions = await withPopulation(database, parentRegions);
 					}
 
 					// 1) Electric share (prefer direct/parent; fallback to aggregated municipalities)

@@ -1,6 +1,29 @@
 import { Router, Request, Response } from "express";
 import { LRUCache } from "lru-cache";
 
+/**
+ * Latest population per region from the `population` table (one row per region and
+ * Stichtag). `regions.population` is deprecated and will be dropped – don't read it.
+ * Without ids: all regions.
+ */
+async function latestPopulation(
+	database: any,
+	ids?: (string | null | undefined)[]
+): Promise<Map<string, number>> {
+	const query = database("population")
+		.distinctOn("region")
+		.select("region", "value")
+		.whereNotNull("value")
+		.orderBy([{ column: "region" }, { column: "period", order: "desc" }]);
+	if (ids) {
+		const list = [...new Set(ids.filter(Boolean).map(String))];
+		if (!list.length) return new Map();
+		query.whereIn("region", list);
+	}
+	const rows = await query;
+	return new Map(rows.map((r: any) => [String(r.region), Number(r.value)]));
+}
+
 const TABLE = "mobility_charging_stations";
 const SOURCE = "Bundesnetzagentur, Ladesäulenregister (CC BY 4.0)";
 
@@ -46,7 +69,7 @@ async function resolveRegions(
 
 	for (const input of inputs) {
 		const row = await database("regions")
-			.select("id", "name", "code", "code_short", "layer", "population")
+			.select("id", "name", "code", "code_short", "layer")
 			.where((qb: any) => {
 				if (isUUID(input)) qb.where("id", input);
 				else qb.where("code_short", input).orWhere("code", input);
@@ -125,10 +148,11 @@ function addRow(stock: Stock, row: any, sign: 1 | -1): void {
 async function regionContext(database: any, regions: any[], filter: Filter | null) {
 	let population: number | null = null;
 	if (regions.length) {
-		population = regions.reduce((sum, r) => sum + (parseInt(r.population, 10) || 0), 0);
+		const pop = await latestPopulation(database, regions.map((r) => r.id));
+		population = regions.reduce((sum, r) => sum + (pop.get(String(r.id)) ?? 0), 0);
 	} else if (!filter) {
-		const de = await database("regions").where({ layer: "country", country: "DE" }).first("population");
-		population = de?.population ?? null;
+		const de = await database("regions").where({ layer: "country", country: "DE" }).first("id");
+		population = de ? (await latestPopulation(database, [de.id])).get(String(de.id)) ?? null : null;
 	}
 
 	if (filter && filter.codes.length) {
@@ -268,7 +292,7 @@ async function handleRegionSnapshot(
 	const codes = Array.from(stocks.keys());
 	const regionRows = codes.length
 		? await database("regions")
-				.select("id", "name", "code", "code_short", "population")
+				.select("id", "name", "code", "code_short")
 				.where({ country: "DE", layer: groupBy })
 				.andWhere((qb: any) =>
 					groupBy === "municipality"
@@ -276,6 +300,7 @@ async function handleRegionSnapshot(
 						: qb.whereIn("code", codes)
 				)
 		: [];
+	const pop = await latestPopulation(database, regionRows.map((r: any) => r.id));
 	const byCode = new Map<string, any>(
 		regionRows.map((r: any) => [groupBy === "municipality" ? r.code_short : r.code, r])
 	);
@@ -286,7 +311,7 @@ async function handleRegionSnapshot(
 			region_code: code,
 			region: region?.id ?? null,
 			name: region?.name ?? null,
-			population: region?.population ?? null,
+			population: region ? pop.get(String(region.id)) ?? null : null,
 			...withTotals(stocks.get(code)!),
 		};
 	});
